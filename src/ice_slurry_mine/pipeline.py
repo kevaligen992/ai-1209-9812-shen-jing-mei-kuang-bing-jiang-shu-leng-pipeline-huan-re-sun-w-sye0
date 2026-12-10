@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import threading
 from typing import Any, Dict, List, Optional, Sequence
 
 from ice_slurry_mine.blockage_guard.service import BlockageGuardArbiter
-from ice_slurry_mine.cooling_ckpt_repo.contracts import BatchCommitCommand
+from ice_slurry_mine.cooling_ckpt_repo.contracts import BatchCommitCommand, EpochConflictError
 from ice_slurry_mine.cooling_ckpt_repo.service import CoolingCheckpointRepo
 from ice_slurry_mine.drift_tunnel_sum.service import (
     DriftTunnelLedger,
@@ -38,6 +39,9 @@ class CoolingAlignmentPipeline:
         self._accumulators: Dict[str, PumpLossAccumulator] = {}
         self._ledgers: Dict[str, DriftTunnelLedger] = {}
         self._guards: Dict[str, BlockageGuardArbiter] = {}
+        # Serializes adjudication + mutation + ledger commit so the pre-flight
+        # decision cannot race a concurrent commit on another serving thread.
+        self._commit_lock = threading.RLock()
 
     def close(self) -> None:
         self._repo.close()
@@ -62,7 +66,13 @@ class CoolingAlignmentPipeline:
         )
 
     def commit_shift_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Parse, frame, guard, fold, step, and atomically commit one shift payload."""
+        """Parse, frame, guard, fold, step, and atomically commit one shift payload.
+
+        Adjudication happens before any live-model mutation: an already-committed
+        ``batch_key`` replays its recorded receipt (even with a now-stale
+        ``expected_epoch``), and an epoch mismatch is rejected up front, so
+        retries and conflict rejections leave the active model untouched.
+        """
         shift_id = str(payload["shift_id"])
         batch_key = str(payload["batch_key"])
         expected_epoch = int(payload.get("expected_epoch", 0))
@@ -70,72 +80,90 @@ class CoolingAlignmentPipeline:
         window_start = float(payload["window_start_ts"])
         window_cutoff = float(payload["window_cutoff_ts"])
 
-        raw_readings: Sequence[Dict[str, Any]] = payload.get("readings", [])
-        parsed: List[PipeSegmentReading] = [parse_reading_dict(item) for item in raw_readings]
-        policy = ShiftWindowPolicy(
-            shift_id=shift_id,
-            window_start_ts=window_start,
-            window_cutoff_ts=window_cutoff,
-        )
-        framed = filter_and_frame_readings(parsed, policy)
-        next_epoch = expected_epoch + 1
-        accum, ledger, guard = self._ensure_shift_state(shift_id, initial_epoch=next_epoch)
-
-        assessment = guard.evaluate_readings(shift_id, framed.readings, calibration_epoch=next_epoch)
-        chunks = slice_into_microbatches(framed, max(1, micro_size)) if framed.readings else []
-
-        if chunks:
-            merged_moments = {
-                "ice_fraction": merge_moment_stats(
-                    [compute_shifted_moments([r.ice_fraction for r in ch.readings]) for ch in chunks]
-                ),
-                "wall_delta_t_c": merge_moment_stats(
-                    [compute_shifted_moments([r.wall_delta_t_c for r in ch.readings]) for ch in chunks]
-                ),
-                "mass_flow_kg_s": merge_moment_stats(
-                    [compute_shifted_moments([r.mass_flow_kg_s for r in ch.readings]) for ch in chunks]
-                ),
-            }
-            batch_contribs = []
-            for chunk in chunks:
-                summary = normalize_pipe_slice(chunk, reference_moments=merged_moments)
-                contribs = build_contributions(summary.records, assessment.attenuation_by_reading)
-                batch_contribs.extend(contribs)
-                accum.accumulate_microbatch(
-                    summary.records,
-                    calibration_epoch=next_epoch,
-                    attenuation_by_reading=assessment.attenuation_by_reading,
+        with self._commit_lock:
+            # Phase 0 — adjudicate against the checkpoint ledger first:
+            # idempotent replay of a historically committed batch wins over the
+            # version fence, and both checks are O(1) indexed reads.
+            replay = self._repo.find_batch_receipt(batch_key)
+            if replay is not None:
+                return {
+                    "receipt": asdict(replay),
+                    "slice_audit": None,
+                    "step": None,
+                    "quarantined_holds": [],
+                }
+            current_epoch = self._repo.active_epoch(shift_id)
+            if expected_epoch != current_epoch:
+                raise EpochConflictError(
+                    f"Optimistic lock mismatch for {shift_id}: expected epoch {expected_epoch}, active is {current_epoch}"
                 )
-            batch_rollup = fold_tunnel_rollups(shift_id, batch_contribs, calibration_epoch=next_epoch)
-            ledger.add_contributions(batch_contribs, calibration_epoch=next_epoch)
-        else:
-            batch_rollup = fold_tunnel_rollups(shift_id, (), calibration_epoch=next_epoch)
 
-        step = accum.apply_shift_step(shift_id=shift_id, calibration_epoch=next_epoch)
-        tunnel_label = (
-            framed.tunnel_ids[0]
-            if len(framed.tunnel_ids) == 1
-            else ("multi" if framed.tunnel_ids else "empty")
-        )
-        receipt = self._repo.commit_batch(
-            BatchCommitCommand(
-                batch_key=batch_key,
+            raw_readings: Sequence[Dict[str, Any]] = payload.get("readings", [])
+            parsed: List[PipeSegmentReading] = [parse_reading_dict(item) for item in raw_readings]
+            policy = ShiftWindowPolicy(
                 shift_id=shift_id,
-                expected_epoch=expected_epoch,
-                tunnel_id=tunnel_label,
-                reading_ids=tuple(r.reading_id for r in framed.readings),
-                heat_loss_dec=batch_rollup.total_heat_loss_dec,
-                model_weights=step.weights_after,
-                active_count=batch_rollup.active_count,
-                holds=assessment.holds,
+                window_start_ts=window_start,
+                window_cutoff_ts=window_cutoff,
             )
-        )
-        return {
-            "receipt": asdict(receipt),
-            "slice_audit": asdict(framed.audit),
-            "step": asdict(step),
-            "quarantined_holds": [asdict(h) for h in assessment.holds],
-        }
+            framed = filter_and_frame_readings(parsed, policy)
+            next_epoch = expected_epoch + 1
+            accum, ledger, guard = self._ensure_shift_state(shift_id, initial_epoch=next_epoch)
+
+            assessment = guard.evaluate_readings(shift_id, framed.readings, calibration_epoch=next_epoch)
+            chunks = slice_into_microbatches(framed, max(1, micro_size)) if framed.readings else []
+
+            if chunks:
+                merged_moments = {
+                    "ice_fraction": merge_moment_stats(
+                        [compute_shifted_moments([r.ice_fraction for r in ch.readings]) for ch in chunks]
+                    ),
+                    "wall_delta_t_c": merge_moment_stats(
+                        [compute_shifted_moments([r.wall_delta_t_c for r in ch.readings]) for ch in chunks]
+                    ),
+                    "mass_flow_kg_s": merge_moment_stats(
+                        [compute_shifted_moments([r.mass_flow_kg_s for r in ch.readings]) for ch in chunks]
+                    ),
+                }
+                batch_contribs = []
+                for chunk in chunks:
+                    summary = normalize_pipe_slice(chunk, reference_moments=merged_moments)
+                    contribs = build_contributions(summary.records, assessment.attenuation_by_reading)
+                    batch_contribs.extend(contribs)
+                    accum.accumulate_microbatch(
+                        summary.records,
+                        calibration_epoch=next_epoch,
+                        attenuation_by_reading=assessment.attenuation_by_reading,
+                    )
+                batch_rollup = fold_tunnel_rollups(shift_id, batch_contribs, calibration_epoch=next_epoch)
+                ledger.add_contributions(batch_contribs, calibration_epoch=next_epoch)
+            else:
+                batch_rollup = fold_tunnel_rollups(shift_id, (), calibration_epoch=next_epoch)
+
+            step = accum.apply_shift_step(shift_id=shift_id, calibration_epoch=next_epoch)
+            tunnel_label = (
+                framed.tunnel_ids[0]
+                if len(framed.tunnel_ids) == 1
+                else ("multi" if framed.tunnel_ids else "empty")
+            )
+            receipt = self._repo.commit_batch(
+                BatchCommitCommand(
+                    batch_key=batch_key,
+                    shift_id=shift_id,
+                    expected_epoch=expected_epoch,
+                    tunnel_id=tunnel_label,
+                    reading_ids=tuple(r.reading_id for r in framed.readings),
+                    heat_loss_dec=batch_rollup.total_heat_loss_dec,
+                    model_weights=step.weights_after,
+                    active_count=batch_rollup.active_count,
+                    holds=assessment.holds,
+                )
+            )
+            return {
+                "receipt": asdict(receipt),
+                "slice_audit": asdict(framed.audit),
+                "step": asdict(step),
+                "quarantined_holds": [asdict(h) for h in assessment.holds],
+            }
 
     def list_epochs(self, shift_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """List committed and rolled-back calibration epochs."""
@@ -143,21 +171,23 @@ class CoolingAlignmentPipeline:
 
     def retract_batch(self, batch_key: str) -> Dict[str, Any]:
         """Retract a late-invalidated pipe batch and recompute exact shift totals."""
-        receipt = self._repo.retract_batch(batch_key)
+        with self._commit_lock:
+            receipt = self._repo.retract_batch(batch_key)
         return asdict(receipt)
 
     def rollback_shift(self, shift_id: str, target_epoch: int) -> Dict[str, Any]:
         """Roll back checkpoint ledger and fence downstream accumulator, ledger, and guard."""
-        accum = self._accumulators.get(shift_id)
-        ledger = self._ledgers.get(shift_id)
-        guard = self._guards.get(shift_id)
-        receipt = self._repo.rollback_to_epoch(
-            shift_id=shift_id,
-            target_epoch=target_epoch,
-            accumulator=accum,
-            ledger=ledger,
-            guard=guard,
-        )
+        with self._commit_lock:
+            accum = self._accumulators.get(shift_id)
+            ledger = self._ledgers.get(shift_id)
+            guard = self._guards.get(shift_id)
+            receipt = self._repo.rollback_to_epoch(
+                shift_id=shift_id,
+                target_epoch=target_epoch,
+                accumulator=accum,
+                ledger=ledger,
+                guard=guard,
+            )
         return {
             "rollback": asdict(receipt),
             "downstream_epochs": {

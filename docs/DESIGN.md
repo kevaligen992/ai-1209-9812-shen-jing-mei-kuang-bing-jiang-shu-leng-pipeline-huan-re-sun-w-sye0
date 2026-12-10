@@ -59,6 +59,7 @@ No circular imports exist, and no shared utility grab-bag module is used.
 - Duplicate `batch_key` commits return idempotent replays without double counting.
 - Mismatched `expected_epoch` raises `EpochConflictError` (HTTP 409).
 - `rollback_to_epoch` atomically invalidates post-target epochs, batches, and blockage holds, and synchronously resets downstream `PumpLossAccumulator`, `DriftTunnelLedger`, and `BlockageGuardArbiter` so stale uncommitted microbatch buffers cannot leak across rollbacks.
+- **Adjudicate-before-mutate**: `CoolingAlignmentPipeline.commit_shift_payload` serializes commits with a lock and adjudicates against the ledger *before* touching any live-model state — first an O(1) primary-key idempotency probe (`find_batch_receipt`), then the version fence (`active_epoch`). A historically committed `batch_key` therefore replays its recorded receipt even when it carries a now-stale `expected_epoch` (legitimate retries are never killed by the version fence and never overwrite the original commit), while unknown keys with mismatched epochs are rejected with zero side effects. Because both decisions precede gradient accumulation, guard evaluation, and the weight step, replay and conflict rejection leave the active model bit-identical, and adjudication latency/peak memory stay constant regardless of history or segment count.
 
 ## 4. Phase-2 Extension Opportunities
 

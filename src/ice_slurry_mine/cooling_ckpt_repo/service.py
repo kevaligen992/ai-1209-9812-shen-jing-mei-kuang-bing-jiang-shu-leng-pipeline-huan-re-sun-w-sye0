@@ -112,6 +112,43 @@ class CoolingCheckpointRepo:
         total_count = sum(int(row["active_count"]) for row in rows)
         return format(total_dec, "f"), total_count
 
+    def _replay_receipt(self, existing: sqlite3.Row) -> CommitReceipt:
+        """Rebuild the recorded receipt for an already-committed batch_key."""
+        latest = self._active_epoch_row(str(existing["shift_id"]))
+        epoch_num = int(latest["calibration_epoch"]) if latest else int(existing["calibration_epoch"])
+        total_dec = str(latest["total_heat_loss_dec"]) if latest else str(existing["heat_loss_dec"])
+        active_cnt = int(latest["active_segment_count"]) if latest else int(existing["active_count"])
+        weights = _parse_weights(latest["model_weights_json"]) if latest else _parse_weights(existing["model_weights_json"])
+        return CommitReceipt(
+            batch_key=str(existing["batch_key"]),
+            shift_id=str(existing["shift_id"]),
+            calibration_epoch=epoch_num,
+            total_heat_loss_dec=total_dec,
+            active_segment_count=active_cnt,
+            model_weights=weights,
+            idempotent_replay=True,
+            holds_recorded=0,
+        )
+
+    def find_batch_receipt(self, batch_key: str) -> Optional[CommitReceipt]:
+        """Read-only idempotency probe: recorded receipt for batch_key, or None.
+
+        Primary-key lookup only; used to adjudicate legitimate retries before any
+        downstream model state is touched.
+        """
+        row = self._conn.execute(
+            "SELECT * FROM pipe_batches WHERE batch_key = ?",
+            (batch_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._replay_receipt(row)
+
+    def active_epoch(self, shift_id: str) -> int:
+        """Latest committed calibration epoch for a shift (0 when none committed)."""
+        row = self._active_epoch_row(shift_id)
+        return int(row["calibration_epoch"]) if row else 0
+
     def commit_batch(self, cmd: BatchCommitCommand) -> CommitReceipt:
         """Atomically commit a pipe batch with idempotent replay and optimistic epoch guard."""
         if not cmd.batch_key.strip() or not cmd.shift_id.strip():
@@ -125,22 +162,9 @@ class CoolingCheckpointRepo:
                 (cmd.batch_key,),
             ).fetchone()
             if existing is not None:
-                latest = self._active_epoch_row(existing["shift_id"])
-                epoch_num = int(latest["calibration_epoch"]) if latest else int(existing["calibration_epoch"])
-                total_dec = str(latest["total_heat_loss_dec"]) if latest else str(existing["heat_loss_dec"])
-                active_cnt = int(latest["active_segment_count"]) if latest else int(existing["active_count"])
-                weights = _parse_weights(latest["model_weights_json"]) if latest else _parse_weights(existing["model_weights_json"])
+                receipt = self._replay_receipt(existing)
                 self._conn.execute("COMMIT;")
-                return CommitReceipt(
-                    batch_key=cmd.batch_key,
-                    shift_id=str(existing["shift_id"]),
-                    calibration_epoch=epoch_num,
-                    total_heat_loss_dec=total_dec,
-                    active_segment_count=active_cnt,
-                    model_weights=weights,
-                    idempotent_replay=True,
-                    holds_recorded=0,
-                )
+                return receipt
 
             current = self._active_epoch_row(cmd.shift_id)
             current_epoch = int(current["calibration_epoch"]) if current else 0
